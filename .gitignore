@@ -1,0 +1,4 @@
+/masq
+/dist/
+*.test
+*.out
