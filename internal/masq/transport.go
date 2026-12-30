@@ -621,5 +621,6 @@ func (e *Endpoint) quicConfig() *quic.Config {
 		MaxIdleTimeout:        e.maxIdleTimeout,
 		MaxIncomingStreams:    maxIncomingStreams,
 		MaxIncomingUniStreams: maxIncomingUniStreams,
+		CongestionControl:     quic.CongestionControlNone,
 	}
 }

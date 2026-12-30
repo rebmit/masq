@@ -22,3 +22,5 @@ require (
 	golang.org/x/net v0.64.0 // indirect
 	golang.org/x/text v0.44.0 // indirect
 )
+
+replace github.com/quic-go/quic-go => github.com/rebmit/quic-go v0.67.1-0.20261230090850-508adb73e4c0
