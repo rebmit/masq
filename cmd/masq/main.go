@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"syscall"
 
 	"github.com/alecthomas/kong"
@@ -16,10 +17,47 @@ import (
 	"github.com/rebmit/masq/internal/masq"
 )
 
+// version is optionally set at build time via -ldflags "-X main.version=...".
+var version = ""
+
+func buildVersion() string {
+	if version != "" {
+		return version
+	}
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "dev"
+	}
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	var rev string
+	var dirty bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			dirty = s.Value == "true"
+		}
+	}
+	if rev != "" {
+		if len(rev) > 12 {
+			rev = rev[:12]
+		}
+		if dirty {
+			return rev + "-dirty"
+		}
+		return rev
+	}
+	return "dev"
+}
+
 type cli struct {
-	Serve  serveCmd  `cmd:"" help:"Run the CONNECT-IP endpoint daemon."`
-	Keygen keygenCmd `cmd:"" help:"Generate a new RFC 10073 composite private key."`
-	Pubkey pubkeyCmd `cmd:"" help:"Derive the SPKI public key from a composite private key."`
+	Version kong.VersionFlag `short:"V" help:"Print version and exit."`
+	Serve   serveCmd         `cmd:"" help:"Run the CONNECT-IP endpoint daemon."`
+	Keygen  keygenCmd        `cmd:"" help:"Generate a new RFC 10073 composite private key."`
+	Pubkey  pubkeyCmd        `cmd:"" help:"Derive the SPKI public key from a composite private key."`
 }
 
 type serveCmd struct {
@@ -35,6 +73,7 @@ func (c *serveCmd) Run() error {
 	}
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
+	log.Info("starting masq", "version", buildVersion())
 
 	cfg, err := masq.LoadConfig(c.Config)
 	if err != nil {
@@ -134,6 +173,7 @@ func main() {
 	ctx := kong.Parse(&args,
 		kong.Name("masq"),
 		kong.Description("A MASQUE CONNECT-IP (RFC 9484) endpoint daemon."),
+		kong.Vars{"version": buildVersion()},
 	)
 	if err := ctx.Run(); err != nil {
 		fmt.Fprintf(os.Stderr, "masq: %v\n", err)
