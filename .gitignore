@@ -1,4 +1,7 @@
 /masq
 /dist/
+/.direnv/
+/result
+/result-*
 *.test
 *.out
