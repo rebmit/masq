@@ -17,10 +17,23 @@ type Options struct {
 	VRF  string
 }
 
+// BatchOffset is the leading headroom required in each packet buffer passed to
+// BatchDevice.ReadBatch and BatchDevice.WriteBatch (e.g. for virtio_net_hdr).
+const BatchOffset = 16
+
 // Device is an opened TUN interface carrying raw IP packets.
 type Device interface {
 	io.ReadWriteCloser
 	Name() string
+}
+
+// BatchDevice is an optional interface implemented by TUN devices that support
+// batched packet I/O, enabling kernel GSO and GRO offloads.
+type BatchDevice interface {
+	Device
+	BatchSize() int
+	ReadBatch(bufs [][]byte, sizes []int, offset int) (int, error)
+	WriteBatch(bufs [][]byte, offset int) (int, error)
 }
 
 // OpenFunc creates and configures a TUN device.

@@ -556,14 +556,34 @@ func (n *Node) handleSession(ctx context.Context, session *Session) {
 
 	log.Info("tunnel up", "name", name, "mtu", n.cfg.Tunnel.MTU, "vrf", n.cfg.Tunnel.VRF)
 
-	if err := relay(dev, session.Conn, log); err != nil && !isNormalCloseError(err) && ctx.Err() == nil {
+	if err := relay(dev, session.Conn, n.cfg.Tunnel.MTU, log); err != nil && !isNormalCloseError(err) && ctx.Err() == nil {
 		log.Info("session ended", "error", err)
 	} else {
 		log.Info("session ended")
 	}
 }
 
-func relay(dev tun.Device, conn *connectip.Conn, log *slog.Logger) error {
+var packetBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, tun.BatchOffset+maxPacketBufSize)
+		return &b
+	},
+}
+
+func getPacketBuf() *[]byte {
+	bp := packetBufPool.Get().(*[]byte)
+	*bp = (*bp)[:cap(*bp)]
+	return bp
+}
+
+func putPacketBuf(bp *[]byte) {
+	packetBufPool.Put(bp)
+}
+
+func relay(dev tun.Device, conn *connectip.Conn, mtu int, log *slog.Logger) error {
+	if bdev, ok := dev.(tun.BatchDevice); ok && bdev.BatchSize() > 1 {
+		return relayBatch(bdev, conn, mtu, log)
+	}
 	errCh := make(chan error, 2)
 
 	// Outbound: TUN -> CONNECT-IP.
@@ -620,6 +640,149 @@ func relay(dev tun.Device, conn *connectip.Conn, log *slog.Logger) error {
 	case <-errCh:
 	case <-time.After(2 * time.Second):
 	}
+	return err
+}
+
+func relayBatch(dev tun.BatchDevice, conn *connectip.Conn, mtu int, log *slog.Logger) error {
+	errCh := make(chan error, 3)
+	done := make(chan struct{})
+	var closeOnce sync.Once
+	stop := func() {
+		closeOnce.Do(func() {
+			close(done)
+			_ = dev.Close()
+			_ = conn.Close()
+		})
+	}
+
+	// Size TX buffers to the configured MTU (minimum 2048 B) rather than 64 KiB:
+	// post-GSO segments from TUN never exceed MTU, avoiding ~8 MiB per session.
+	txBufSize := min(max(mtu+64, 2048), maxPacketBufSize)
+
+	var wg sync.WaitGroup
+
+	// Outbound: TUN -> CONNECT-IP (batched for kernel GSO).
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		txBatch := dev.BatchSize()
+		bufs := make([][]byte, txBatch)
+		sizes := make([]int, txBatch)
+		for i := range bufs {
+			bufs[i] = make([]byte, tun.BatchOffset+txBufSize)
+		}
+		icmpBuf := [][]byte{make([]byte, tun.BatchOffset+txBufSize)}
+		for {
+			n, err := dev.ReadBatch(bufs, sizes, tun.BatchOffset)
+			if err != nil {
+				errCh <- err
+				stop()
+				return
+			}
+			for i := range n {
+				pkt := bufs[i][tun.BatchOffset : tun.BatchOffset+sizes[i]]
+				compensateHopLimit(pkt)
+				icmp, err := conn.WritePacket(pkt)
+				if err != nil {
+					if isFatalRelayError(err) {
+						errCh <- err
+						stop()
+						return
+					}
+					log.Debug("dropping outbound packet", "error", err)
+					continue
+				}
+				if len(icmp) > 0 {
+					if needed := tun.BatchOffset + len(icmp); cap(icmpBuf[0]) < needed {
+						icmpBuf[0] = make([]byte, needed)
+					}
+					copy(icmpBuf[0][tun.BatchOffset:], icmp)
+					icmpBuf[0] = icmpBuf[0][:tun.BatchOffset+len(icmp)]
+					_, err := dev.WriteBatch(icmpBuf, tun.BatchOffset)
+					icmpBuf[0] = icmpBuf[0][:cap(icmpBuf[0])]
+					if err != nil {
+						errCh <- err
+						stop()
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	// Inbound: CONNECT-IP -> TUN (batched for kernel GRO).
+	rxBatch := min(dev.BatchSize(), 64)
+	type rxItem struct {
+		bp  *[]byte
+		len int
+	}
+	rxCh := make(chan rxItem, rxBatch)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer close(rxCh)
+		for {
+			bp := getPacketBuf()
+			n, err := conn.ReadPacket((*bp)[tun.BatchOffset:])
+			if err != nil {
+				putPacketBuf(bp)
+				errCh <- err
+				stop()
+				return
+			}
+			select {
+			case rxCh <- rxItem{bp: bp, len: tun.BatchOffset + n}:
+			case <-done:
+				putPacketBuf(bp)
+				return
+			}
+		}
+	}()
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		ptrs := make([]*[]byte, 0, rxBatch)
+		bufs := make([][]byte, 0, rxBatch)
+		for item := range rxCh {
+			ptrs = append(ptrs, item.bp)
+			bufs = append(bufs, (*item.bp)[:item.len])
+			for len(bufs) < rxBatch {
+				select {
+				case next, ok := <-rxCh:
+					if !ok {
+						goto flush
+					}
+					ptrs = append(ptrs, next.bp)
+					bufs = append(bufs, (*next.bp)[:next.len])
+				default:
+					goto flush
+				}
+			}
+		flush:
+			_, err := dev.WriteBatch(bufs, tun.BatchOffset)
+			for i, bp := range ptrs {
+				putPacketBuf(bp)
+				ptrs[i] = nil
+				bufs[i] = nil
+			}
+			ptrs = ptrs[:0]
+			bufs = bufs[:0]
+			if err != nil {
+				errCh <- err
+				stop()
+				for rem := range rxCh {
+					putPacketBuf(rem.bp)
+				}
+				return
+			}
+		}
+	}()
+
+	err := <-errCh
+	stop()
+	wg.Wait()
 	return err
 }
 
