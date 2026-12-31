@@ -5,6 +5,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"net/http"
+	_ "net/http/pprof"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -64,6 +66,7 @@ type serveCmd struct {
 	Config   string `name:"config" required:"" type:"existingfile" help:"Path to the local JSON configuration file."`
 	Registry string `name:"registry" type:"existingfile" help:"Optional override for the shared registry JSON file."`
 	Debug    bool   `help:"Enable debug logging."`
+	Pprof    string `name:"pprof" help:"Optional HTTP address to serve net/http/pprof (e.g. 127.0.0.1:6060)."`
 }
 
 func (c *serveCmd) Run() error {
@@ -74,6 +77,15 @@ func (c *serveCmd) Run() error {
 	log := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: level}))
 	slog.SetDefault(log)
 	log.Info("starting masq", "version", buildVersion())
+
+	if c.Pprof != "" {
+		go func() {
+			log.Info("serving pprof", "address", c.Pprof)
+			if err := http.ListenAndServe(c.Pprof, nil); err != nil {
+				log.Warn("pprof server stopped", "error", err)
+			}
+		}()
+	}
 
 	cfg, err := masq.LoadConfig(c.Config)
 	if err != nil {
