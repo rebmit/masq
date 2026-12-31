@@ -25,4 +25,4 @@ require (
 	golang.zx2c4.com/wintun v0.0.0-20230126152724-0fa3db229ce2 // indirect
 )
 
-replace github.com/quic-go/quic-go => github.com/rebmit/quic-go v0.67.1-0.20261231075026-680275b97212
+replace github.com/quic-go/quic-go => github.com/rebmit/quic-go v0.67.1-0.20261231085333-573f6993ec10
